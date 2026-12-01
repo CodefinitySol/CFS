@@ -12,6 +12,10 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          # Keep the job's GITHUB_TOKEN out of .git/config, where a
+          # compromised build step could read it.
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -22,20 +26,46 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Guard against padded or obfuscated configs
+        run: |
+          set -uo pipefail
+          fail=0
+          for f in postcss.config.mjs next.config.ts next.config.mjs next.config.js tailwind.config.ts; do
+            [ -f "$f" ] || continue
+            size=$(wc -c < "$f")
+            if [ "$size" -gt 2048 ]; then
+              echo "::error file=$f::config is ${size} bytes (>2048) - possible hidden payload"
+              fail=1
+            fi
+            if ! awk 'length > 400 { exit 1 }' "$f"; then
+              echo "::error file=$f::line over 400 chars - possible padded payload"
+              fail=1
+            fi
+          done
+          if [ -e init ]; then
+            echo "::error::unexpected 'init' file at repo root"
+            fail=1
+          fi
+          if grep -q 'node init' package.json; then
+            echo "::error::package.json invokes 'node init'"
+            fail=1
+          fi
+          exit $fail
+
       - name: Build (verify)
         run: NODE_OPTIONS="--max-old-space-size=1024" npm run build
 
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: 143.198.231.83
-          username: root
-          key: ${{ secrets.WEBSITE_SSH_KEY }}
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
           script: |
-            eval "$(ssh-agent -s)"
-            ssh-add - <<< "${{ secrets.WEBSITE_SSH_KEY }}"
-            cd /var/www/CFS
-            git pull origin main
+            set -euo pipefail
+            cd ${{ secrets.DEPLOY_PATH }}
+            git fetch --prune origin
+            git pull --ff-only origin main
             npm ci
             NODE_OPTIONS="--max-old-space-size=1024" npm run build
             pm2 restart codefinity-website --update-env
